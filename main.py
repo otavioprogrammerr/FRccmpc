@@ -1,343 +1,115 @@
 import cv2
 import os
 import numpy as np
-import sqlite3
+import time
+import serial
+import serial.tools.list_ports
 from datetime import datetime, time as timeobj
-import base64
-from werkzeug.utils import secure_filename
-from flask import Flask, render_template, request, jsonify, send_from_directory, redirect, url_for
-from flask_login import LoginManager, UserMixin, login_required, login_user, logout_user
-import sys
-import shutil
-from dotenv import load_dotenv
-import psycopg2
-from psycopg2.extras import RealDictCursor
-from serverless_wsgi import handle_request # type: ignore
+from openpyxl import Workbook, load_workbook
+import customtkinter as ctk
+from tkinter import messagebox
+from PIL import Image, ImageTk
 
-# Carrega variáveis de ambiente
-load_dotenv()
+script_dir = os.path.dirname(os.path.abspath(__file__))
+caminho_icon = os.path.join(script_dir, "icon.png")
+caminho_registro = os.path.join(script_dir, "registro_atrasos.xlsx")
+pasta_rostos = os.path.join(script_dir, "rostos_salvos")
 
-# Configuração do Flask
-app = Flask(__name__)
-app.config['UPLOAD_FOLDER'] = os.path.join('static', 'rostos')
-app.config['DATABASE_URL'] = os.getenv('DATABASE_URL', 'sqlite:///static/registro.db')
-app.secret_key = os.getenv('SECRET_KEY', 'sua-chave-secreta-aqui')
-app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg'}
+def capturar_rostos(nome, turno, turma):
+    pasta = os.path.join(pasta_rostos, nome)
+    os.makedirs(pasta, exist_ok=True)
+    with open(os.path.join(pasta, "turno.txt"), 'w') as f:
+        f.write(turno)
+    with open(os.path.join(pasta, "turma.txt"), 'w') as f:
+        f.write(turma)
 
-# Configuração do Flask-Login
-login_manager = LoginManager()
-login_manager.init_app(app)
-login_manager.login_view = 'login'
-
-class User(UserMixin):
-    def __init__(self, id):
-        self.id = id
-
-# Usuário único com senha fixa
-USUARIO = {
-    "id": 1,
-    "username": "admin",
-    "password": os.getenv('ADMIN_PASSWORD', 'olavo-ccm')
-}
-
-@login_manager.user_loader
-def load_user(user_id):
-    return User(user_id)
-
-# Verificação do módulo OpenCV
-try:
-    if hasattr(cv2, 'face'):
-        face_module = cv2.face
-    elif hasattr(cv2, 'face_LBPH'):
-        face_module = cv2.face_LBPH
-    else:
-        from cv2 import face as face_module
-except (ImportError, AttributeError) as e:
-    raise ImportError("Módulo face não encontrado. Instale opencv-contrib-python-headless") from e
-
-# Funções auxiliares
-def get_db_connection():
-    if app.config['DATABASE_URL'].startswith('postgres://'):
-        conn = psycopg2.connect(app.config['DATABASE_URL'], sslmode='require')
-        conn.autocommit = True
-        return conn
-    else:
-        db_path = app.config['DATABASE_URL'].replace('sqlite:///', '')
-        return sqlite3.connect(db_path)
-
-def init_db():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    if app.config['DATABASE_URL'].startswith('postgres://'):
-        # Comandos para PostgreSQL
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS pessoas (
-                id SERIAL PRIMARY KEY,
-                nome TEXT NOT NULL,
-                turno TEXT NOT NULL,
-                turma TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS registros (
-                id SERIAL PRIMARY KEY,
-                pessoa_id INTEGER REFERENCES pessoas(id),
-                data TEXT NOT NULL,
-                hora TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS turmas (
-                id SERIAL PRIMARY KEY,
-                nome TEXT NOT NULL UNIQUE
-            )
-        ''')
-        cursor.execute("INSERT INTO turmas (nome) VALUES ('6A') ON CONFLICT (nome) DO NOTHING")
-    else:
-        # Comandos para SQLite
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS pessoas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nome TEXT NOT NULL,
-                turno TEXT NOT NULL,
-                turma TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS registros (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pessoa_id INTEGER,
-                data TEXT NOT NULL,
-                hora TEXT NOT NULL,
-                FOREIGN KEY (pessoa_id) REFERENCES pessoas (id)
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS turmas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nome TEXT NOT NULL UNIQUE
-            )
-        ''')
-        cursor.execute("INSERT OR IGNORE INTO turmas (nome) VALUES ('6A')")
-    
-    conn.commit()
-    conn.close()
-
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in app.config['ALLOWED_EXTENSIONS']
-
-def get_rosto_path(nome):
-    return os.path.join(app.config['UPLOAD_FOLDER'], secure_filename(nome))
-
-def processar_rosto(frame):
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    cap = cv2.VideoCapture(0)
     face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
-    if len(faces) == 0:
-        return None
-    (x, y, w, h) = faces[0]
-    return gray[y:y+h, x:x+w]
+    contador = 0
+    tempo_inicio = time.time()
+    max_fotos = 100
 
-def criar_reconhecedor():
-    try:
-        return face_module.LBPHFaceRecognizer_create()
-    except AttributeError:
-        try:
-            return cv2.face_LBPH.LBPHFaceRecognizer_create()
-        except AttributeError:
-            try:
-                return cv2.createLBPHFaceRecognizer()
-            except AttributeError as e:
-                raise Exception("Não foi possível criar o reconhecedor facial") from e
+    while time.time() - tempo_inicio < 5:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
+        for (x, y, w, h) in faces:
+            rosto = gray[y:y + h, x:x + w]
+            cv2.imwrite(f"{pasta}/{contador}.jpg", rosto)
+            contador += 1
+            cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
+            cv2.putText(frame, f"Fotos: {contador}", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            if contador >= max_fotos:
+                break
+        tempo_restante = max(0, 5 - int(time.time() - tempo_inicio))
+        cv2.putText(frame, f"Tempo restante: {tempo_restante}s", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        cv2.imshow("Capturando Rosto", frame)
+        if cv2.waitKey(1) & 0xFF == 27:
+            break
+    cap.release()
+    cv2.destroyAllWindows()
 
 def treinar_reconhecedor():
-    recognizer = criar_reconhecedor()
-    nomes_map = {}
+    recognizer = cv2.face.LBPHFaceRecognizer_create()
+    nomes = []
+    ids = []
+    imagens = []
     turnos_map = {}
     turmas_map = {}
-    imagens = []
-    ids = []
-    
-    conn = get_db_connection()
-    try:
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute("SELECT id, nome, turno, turma FROM pessoas")
-        else:
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, nome, turno, turma FROM pessoas")
-        
-        pessoas = cursor.fetchall()
-        
-        for pessoa in pessoas:
-            if app.config['DATABASE_URL'].startswith('postgres://'):
-                pessoa_id, nome, turno, turma = pessoa['id'], pessoa['nome'], pessoa['turno'], pessoa['turma']
-            else:
-                pessoa_id, nome, turno, turma = pessoa
-            
-            pasta = get_rosto_path(nome)
-            if not os.path.exists(pasta):
-                continue
-                
-            for arquivo in os.listdir(pasta):
-                if arquivo.endswith(('.jpg', '.png', '.jpeg')):
-                    img_path = os.path.join(pasta, arquivo)
-                    img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
-                    if img is not None:
-                        imagens.append(img)
-                        ids.append(pessoa_id)
-            
-            nomes_map[pessoa_id] = nome
-            turnos_map[pessoa_id] = turno
-            turmas_map[pessoa_id] = turma
-    
-    finally:
-        conn.close()
-    
-    if len(imagens) == 0:
-        return None, None, None, None
-        
-    recognizer.train(imagens, np.array(ids))
-    return recognizer, nomes_map, turnos_map, turmas_map
-
-# Rotas de autenticação
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        username = request.form.get('username')
-        password = request.form.get('password')
-        
-        if username == USUARIO['username'] and password == USUARIO['password']:
-            user = User(USUARIO['id'])
-            login_user(user)
-            return redirect(url_for('index'))
-        
-        return render_template('login.html', error="Credenciais inválidas")
-    
-    return render_template('login.html')
-
-@app.route('/logout')
-@login_required
-def logout():
-    logout_user()
-    return redirect(url_for('login'))
-
-# Rotas principais
-@app.route('/')
-@login_required
-def index():
-    return render_template('index.html')
-
-@app.route('/cadastro')
-@login_required
-def cadastro():
-    conn = get_db_connection()
-    try:
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row['nome'] for row in cursor.fetchall()]
-        else:
-            cursor = conn.cursor()
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row[0] for row in cursor.fetchall()]
-    finally:
-        conn.close()
-    return render_template('cadastro.html', turmas=turmas)
-
-@app.route('/api/capturar_fotos', methods=['POST'])
-@login_required
-def api_capturar_fotos():
-    data = request.get_json()
-    nome = data.get('nome')
-    turno = data.get('turno')
-    turma = data.get('turma')
-    fotos = data.get('fotos', [])
-    
-    if not nome or not turno or not turma:
-        return jsonify({'success': False, 'message': 'Preencha todos os campos!'})
-    
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor.execute("SELECT id FROM pessoas WHERE nome = %s", (nome,))
-        else:
-            cursor.execute("SELECT id FROM pessoas WHERE nome = ?", (nome,))
-        
-        if cursor.fetchone():
-            return jsonify({'success': False, 'message': f'A pessoa "{nome}" já está cadastrada!'})
-        
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor.execute("INSERT INTO pessoas (nome, turno, turma) VALUES (%s, %s, %s) RETURNING id", 
-                          (nome, turno, turma))
-            pessoa_id = cursor.fetchone()['id']
-        else:
-            cursor.execute("INSERT INTO pessoas (nome, turno, turma) VALUES (?, ?, ?)", 
-                          (nome, turno, turma))
-            pessoa_id = cursor.lastrowid
-        
-        conn.commit()
-    
-    finally:
-        conn.close()
-    
-    pasta = get_rosto_path(nome)
-    os.makedirs(pasta, exist_ok=True)
-    
-    for i, foto_data in enumerate(fotos):
-        try:
-            header, encoded = foto_data.split(",", 1)
-            binary_data = base64.b64decode(encoded)
-            nparr = np.frombuffer(binary_data, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            
-            if img is not None:
-                rosto = processar_rosto(img)
-                if rosto is not None:
-                    cv2.imwrite(os.path.join(pasta, f"{i}.jpg"), rosto)
-        except Exception as e:
-            print(f"Erro ao processar foto {i}: {str(e)}")
+    pasta = pasta_rostos
+    atual_id = 0
+    for nome in os.listdir(pasta):
+        caminho = os.path.join(pasta, nome)
+        if not os.path.isdir(caminho):
             continue
-    
-    return jsonify({'success': True, 'message': f'Cadastro de {nome} realizado com sucesso!'})
+        turno_path = os.path.join(caminho, "turno.txt")
+        turma_path = os.path.join(caminho, "turma.txt")
+        turno = open(turno_path).read().strip() if os.path.exists(turno_path) else "?"
+        turma = open(turma_path).read().strip() if os.path.exists(turma_path) else "?"
+        for arquivo in os.listdir(caminho):
+            if arquivo.endswith(".jpg"):
+                img_path = os.path.join(caminho, arquivo)
+                img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+                if img is None:
+                    continue
+                imagens.append(img)
+                ids.append(atual_id)
+        nomes.append(nome)
+        turnos_map[nome] = turno
+        turmas_map[nome] = turma
+        atual_id += 1
+    if len(imagens) == 0:
+        raise Exception("Nenhum rosto encontrado para treinamento.")
+    recognizer.train(imagens, np.array(ids))
+    return recognizer, nomes, turnos_map, turmas_map
 
-@app.route('/monitorar')
-@login_required
-def monitorar():
-    return render_template('monitorar.html')
-
-@app.route('/api/reconhecer', methods=['POST'])
-@login_required
-def api_reconhecer():
-    try:
-        recognizer, nomes_map, turnos_map, turmas_map = treinar_reconhecedor()
-        if recognizer is None:
-            return jsonify({'success': False, 'message': 'Nenhum rosto cadastrado para reconhecimento'})
-        
-        data = request.get_json()
-        image_data = data['image'].split(',')[1]
-        nparr = np.frombuffer(base64.b64decode(image_data), np.uint8)
-        frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        
+def monitorar(recognizer, nomes, turnos_map, turmas_map):
+    cap = cv2.VideoCapture(0)
+    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    porta_serial = None
+    for porta in serial.tools.list_ports.comports():
+        if "Arduino" in porta.description or "ttyUSB" in porta.device:
+            porta_serial = porta.device
+            break
+    arduino = serial.Serial(porta_serial, 9600, timeout=1) if porta_serial else None
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         faces = face_cascade.detectMultiScale(gray, 1.1, 5)
-        
-        resultados = []
         for (x, y, w, h) in faces:
             rosto = gray[y:y+h, x:x+w]
             id_, confianca = recognizer.predict(rosto)
-            
             if confianca < 80:
-                nome = nomes_map.get(id_, "Desconhecido")
-                turno = turnos_map.get(id_, "turno_desconhecido")
-                turma = turmas_map.get(id_, "turma_desconhecida")
-                
-                if nome == "Desconhecido":
-                    continue
-                
+                nome = nomes[id_]
+                print(f"[INFO] Rosto reconhecido: {nome} (confiança: {confianca:.2f})")
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                cv2.putText(frame, nome, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+                turno = turnos_map[nome]
+                turma = turmas_map[nome]
                 agora = datetime.now()
                 if turno == "manha":
                     limite = datetime.combine(agora.date(), timeobj(7, 10))
@@ -348,188 +120,260 @@ def api_reconhecer():
                 else:
                     limite = datetime.combine(agora.date(), timeobj(0, 0))
                     fim = datetime.combine(agora.date(), timeobj(23, 59))
-                
                 if limite <= agora <= fim:
-                    data_str = agora.strftime("%d-%m-%Y")
-                    hora_str = agora.strftime("%H:%M:%S")
-                    
-                    conn = get_db_connection()
-                    try:
-                        cursor = conn.cursor()
-                        if app.config['DATABASE_URL'].startswith('postgres://'):
-                            cursor.execute('''
-                                SELECT id FROM registros 
-                                WHERE pessoa_id = %s AND data = %s
-                            ''', (id_, data_str))
-                        else:
-                            cursor.execute('''
-                                SELECT id FROM registros 
-                                WHERE pessoa_id = ? AND data = ?
-                            ''', (id_, data_str))
-                        
-                        if not cursor.fetchone():
-                            if app.config['DATABASE_URL'].startswith('postgres://'):
-                                cursor.execute('''
-                                    INSERT INTO registros (pessoa_id, data, hora)
-                                    VALUES (%s, %s, %s)
-                                ''', (id_, data_str, hora_str))
-                            else:
-                                cursor.execute('''
-                                    INSERT INTO registros (pessoa_id, data, hora)
-                                    VALUES (?, ?, ?)
-                                ''', (id_, data_str, hora_str))
-                            conn.commit()
-                            registrado = True
-                        else:
-                            registrado = False
-                    finally:
-                        conn.close()
-                    
-                    resultados.append({
-                        'nome': nome,
-                        'confianca': float(confianca),
-                        'registrado': registrado,
-                        'turno': turno,
-                        'turma': turma
-                    })
-        
-        return jsonify({
-            'success': True,
-            'resultados': resultados,
-            'timestamp': datetime.now().strftime("%H:%M:%S")
-        })
-    
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': f'Erro no reconhecimento: {str(e)}'
-        })
-
-@app.route('/relatorios')
-@login_required
-def relatorios():
-    conn = get_db_connection()
-    try:
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row['nome'] for row in cursor.fetchall()]
-        else:
-            cursor = conn.cursor()
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row[0] for row in cursor.fetchall()]
-        
-        dados_por_turma = {}
-        for turma in turmas:
-            if app.config['DATABASE_URL'].startswith('postgres://'):
-                cursor.execute('''
-                    SELECT p.nome, p.turno, COUNT(r.id) as total_atrasos, 
-                           SUM(CASE 
-                               WHEN p.turno = 'manha' AND r.hora > '07:10:00' THEN 
-                                   EXTRACT(EPOCH FROM (r.hora::time - '07:10:00'::time))
-                               WHEN p.turno = 'tarde' AND r.hora > '13:10:00' THEN 
-                                   EXTRACT(EPOCH FROM (r.hora::time - '13:10:00'::time))
-                               ELSE 0
-                           END) as total_atraso
-                    FROM pessoas p
-                    LEFT JOIN registros r ON p.id = r.pessoa_id
-                    WHERE p.turma = %s
-                    GROUP BY p.id, p.nome, p.turno
-                ''', (turma,))
-                
-                dados_por_turma[turma] = []
-                for row in cursor.fetchall():
-                    total_segundos_atraso = row['total_atraso'] or 0
-                    minutos = int(total_segundos_atraso // 60)
-                    segundos = int(total_segundos_atraso % 60)
-                    dados_por_turma[turma].append({
-                        'nome': row['nome'],
-                        'turno': row['turno'],
-                        'total_atrasos': row['total_atrasos'],
-                        'tempo_atraso': f"{minutos} min {segundos} s"
-                    })
+                    data = agora.strftime("%d-%m-%Y")
+                    hora = agora.strftime("%H:%M:%S")
+                    arquivo = caminho_registro
+                    if not os.path.exists(arquivo):
+                        wb = Workbook()
+                        wb.remove(wb.active)
+                        wb.save(arquivo)
+                    wb = load_workbook(arquivo)
+                    aba = wb[turma] if turma in wb.sheetnames else wb.create_sheet(turma)
+                    linhas = list(aba.iter_rows(values_only=True))
+                    dias_pessoa = [(linha[0], linha[1]) for linha in linhas if linha and linha[0] == nome]
+                    if (nome, data) not in dias_pessoa:
+                        aba.append([nome, data, hora])
+                        wb.save(arquivo)
+                        print(f"[REGISTRO] {nome} registrado às {hora} em {data}")
+                    else:
+                        print(f"[INFO] {nome} já registrado em {hora}")
+                if arduino:
+                    arduino.write(b'K')
             else:
-                cursor.execute('''
-                    SELECT p.nome, p.turno, COUNT(r.id) as total_atrasos, 
-                           SUM(CASE 
-                               WHEN p.turno = 'manha' AND TIME(r.hora) > TIME('07:10:00') THEN 
-                                   (JULIANDAY(TIME(r.hora)) - JULIANDAY(TIME('07:10:00'))) * 86400
-                               WHEN p.turno = 'tarde' AND TIME(r.hora) > TIME('13:10:00') THEN 
-                                   (JULIANDAY(TIME(r.hora)) - JULIANDAY(TIME('13:10:00'))) * 86400
-                               ELSE 0
-                           END) as total_atraso
-                    FROM pessoas p
-                    LEFT JOIN registros r ON p.id = r.pessoa_id
-                    WHERE p.turma = ?
-                    GROUP BY p.id
-                ''', (turma,))
-                
-                dados_por_turma[turma] = []
-                for row in cursor.fetchall():
-                    total_segundos_atraso = row[3] or 0
+                if arduino:
+                    arduino.write(b'D')
+        cv2.imshow("Reconhecimento", frame)
+        key = cv2.waitKey(1) & 0xFF
+        if key == 27:
+            break
+    cap.release()
+    cv2.destroyAllWindows()
+    if arduino:
+        arduino.close()
+
+def iniciar_interface():
+    def carregar_turmas():
+        if os.path.exists(caminho_registro):
+            wb = load_workbook(caminho_registro)
+            return [sheet.title for sheet in wb.worksheets if sheet.title != "Sheet"]
+        return []
+
+    turmas = carregar_turmas() or ["6A"]
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("green")
+
+    app = ctk.CTk()
+    app.attributes("-fullscreen", True)
+    app.title("Sistema de Atrasos CCM Olavo Bilac")
+    app.bind("<Escape>", lambda e: app.attributes("-fullscreen", False))
+
+    try:
+        imagem_icon = Image.open(caminho_icon)
+        imagem_icon.thumbnail((2400, 1800))
+        img_tk = ImageTk.PhotoImage(imagem_icon)
+        bg_label = ctk.CTkLabel(app, image=img_tk, text="")
+        bg_label.image = img_tk
+        bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+    except Exception:
+        print(f"[AVISO] {caminho_icon} não encontrado.")
+
+    frame = ctk.CTkFrame(app, fg_color="#002200", corner_radius=10)
+    frame.place(relx=0.5, rely=0.5, anchor="center")
+
+    titulo = ctk.CTkLabel(frame, text="Cadastro de Pessoa", font=("Arial", 20), text_color="#00ff00")
+    titulo.pack(pady=10)
+
+    entrada_nome = ctk.CTkEntry(frame, placeholder_text="Nome")
+    entrada_nome.pack(pady=5)
+
+    turno_opcao = ctk.CTkOptionMenu(frame, values=["manha", "tarde", "test"])
+    turno_opcao.pack(pady=5)
+    turno_opcao.set("manha")
+
+    turma_opcao = ctk.CTkOptionMenu(frame, values=turmas)
+    turma_opcao.pack(pady=5)
+    turma_opcao.set("6A")
+
+    def cadastrar():
+        nome = entrada_nome.get().strip()
+        turno = turno_opcao.get().strip()
+        turma = turma_opcao.get().strip()
+        if not nome or not turno or not turma:
+            messagebox.showerror("Erro", "Preencha todos os campos!")
+            return
+        caminho_pessoa = os.path.join(pasta_rostos, nome)
+        if os.path.exists(caminho_pessoa):
+            messagebox.showerror("Erro", f"A pessoa '{nome}' já está cadastrada!")
+            return
+        capturar_rostos(nome, turno, turma)
+        messagebox.showinfo("Sucesso", f"Captura de {nome} finalizada.")
+
+    def iniciar():
+        try:
+            rec, nomes, turnos_map, turmas_map = treinar_reconhecedor()
+            monitorar(rec, nomes, turnos_map, turmas_map)
+        except Exception as e:
+            messagebox.showerror("Erro", str(e))
+
+    def listar_cadastrados():
+        janela = ctk.CTkToplevel()
+        janela.title("Ver Turmas")
+        janela.geometry("600x600")
+
+        frame_topo = ctk.CTkFrame(janela)
+        frame_topo.pack(fill="x", pady=5)
+
+        frame_botoes = ctk.CTkFrame(janela)
+        frame_botoes.pack(pady=10)
+
+        texto = ctk.CTkTextbox(janela, wrap="word")
+        texto.pack(expand=True, fill="both", padx=10, pady=10)
+
+        def abrir_edicao_turmas():
+            edicao = ctk.CTkToplevel(janela)
+            edicao.title("Editar Turmas")
+            edicao.geometry("400x300")
+
+            entrada_nova = ctk.CTkEntry(edicao, placeholder_text="Nova Turma")
+            entrada_nova.pack(pady=10)
+
+            combo_turmas = ctk.CTkComboBox(edicao, values=carregar_turmas())
+            combo_turmas.pack(pady=10)
+
+            def atualizar():
+                novas = carregar_turmas()
+                turma_opcao.configure(values=novas)
+                combo_turmas.configure(values=novas)
+                if novas:
+                    turma_opcao.set(novas[0])
+                    combo_turmas.set(novas[0])
+
+            def adicionar():
+                nova = entrada_nova.get().strip()
+                if not nova:
+                    return
+                if os.path.exists(caminho_registro):
+                    wb = load_workbook(caminho_registro)
+                    if nova not in wb.sheetnames:
+                        wb.create_sheet(nova)
+                        wb.save(caminho_registro)
+                        atualizar()
+                        messagebox.showinfo("Sucesso", f"Turma '{nova}' adicionada.")
+
+            def remover():
+                turma = combo_turmas.get().strip()
+                if os.path.exists(caminho_registro):
+                    wb = load_workbook(caminho_registro)
+                    if turma in wb.sheetnames:
+                        wb.remove(wb[turma])
+                        wb.save(caminho_registro)
+                        atualizar()
+                        messagebox.showinfo("Sucesso", f"Turma '{turma}' removida.")
+
+            ctk.CTkButton(edicao, text="Adicionar", command=adicionar).pack(pady=5)
+            ctk.CTkButton(edicao, text="Remover Selecionada", command=remover).pack(pady=5)
+
+        ctk.CTkButton(frame_topo, text="Editar Turmas", command=abrir_edicao_turmas).pack(side="right", padx=10)
+        def limpar_registros():
+            def confirmar():
+                senha = entrada_senha.get().strip()
+                if senha != "olavo":
+                    messagebox.showerror("Erro", "Senha incorreta.")
+                    popup.destroy()
+                    return
+                if not os.path.exists(caminho_registro):
+                    messagebox.showinfo("Aviso", "Nenhum registro encontrado.")
+                    popup.destroy()
+                    return
+                wb = load_workbook(caminho_registro)
+                for aba in wb.worksheets:
+                    if aba.title != "Sheet":
+                        aba.delete_rows(1, aba.max_row)
+                wb.save(caminho_registro)
+                messagebox.showinfo("Sucesso", "Registros de atrasos foram apagados.")
+                popup.destroy()
+
+            popup = ctk.CTkToplevel(janela)
+            popup.title("Confirmação de Senha")
+            popup.geometry("300x150")
+
+            ctk.CTkLabel(popup, text="Digite a senha para limpar registros:").pack(pady=10)
+            entrada_senha = ctk.CTkEntry(popup, show="*")
+            entrada_senha.pack(pady=5)
+            ctk.CTkButton(popup, text="Confirmar", command=confirmar).pack(pady=10)
+
+        ctk.CTkButton(frame_topo, text="Limpar Registros", command=limpar_registros).pack(side="left", padx=10)
+
+
+        pasta_base = pasta_rostos
+        dados_por_turma = {}
+        if os.path.exists(pasta_base):
+            for nome in os.listdir(pasta_base):
+                caminho = os.path.join(pasta_base, nome)
+                if not os.path.isdir(caminho):
+                    continue
+                turma_path = os.path.join(caminho, "turma.txt")
+                turno_path = os.path.join(caminho, "turno.txt")
+                turno = open(turno_path).read().strip() if os.path.exists(turno_path) else "?"
+                turma = open(turma_path).read().strip() if os.path.exists(turma_path) else "?"
+                if turma not in dados_por_turma:
+                    dados_por_turma[turma] = []
+                dados_por_turma[turma].append((nome, turno))
+
+        def mostrar_alunos(turma):
+            texto.delete("1.0", "end")
+            alunos = dados_por_turma.get(turma, [])
+            if not alunos:
+                texto.insert("end", f"Nenhum aluno na turma {turma}.")
+            else:
+                for nome, turno in alunos:
+                    total_atrasos = 0
+                    total_segundos_atraso = 0
+                    if os.path.exists(caminho_registro):
+                        wb = load_workbook(caminho_registro)
+                        if turma in wb.sheetnames:
+                            aba = wb[turma]
+                            for row in aba.iter_rows(values_only=True):
+                                if row and row[0] == nome:
+                                    data_str, hora_str = row[1], row[2]
+                                    try:
+                                        data = datetime.strptime(data_str, "%d-%m-%Y")
+                                        hora = datetime.strptime(hora_str, "%H:%M:%S").time()
+                                        dt_chegada = datetime.combine(data, hora)
+                                        if turno == "manha":
+                                            limite = datetime.combine(data, timeobj(7, 10))
+                                        elif turno == "tarde":
+                                            limite = datetime.combine(data, timeobj(13, 10))
+                                        else:
+                                            limite = datetime.combine(data, timeobj(0, 0))
+                                        if dt_chegada > limite:
+                                            atraso = (dt_chegada - limite).total_seconds()
+                                            total_atrasos += 1
+                                            total_segundos_atraso += atraso
+                                    except Exception as e:
+                                        print(f"[ERRO] Erro ao processar horário de {nome}: {e}")
                     minutos = int(total_segundos_atraso // 60)
                     segundos = int(total_segundos_atraso % 60)
-                    dados_por_turma[turma].append({
-                        'nome': row[0],
-                        'turno': row[1],
-                        'total_atrasos': row[2],
-                        'tempo_atraso': f"{minutos} min {segundos} s"
-                    })
-    finally:
-        conn.close()
-    
-    return render_template('relatorios.html', turmas=turmas, dados_por_turma=dados_por_turma)
+                    texto.insert("end", f"Nome: {nome}\n")
+                    texto.insert("end", f"Turno: {turno}\n")
+                    texto.insert("end", f"Atrasos: {total_atrasos} vez(es)\n")
+                    texto.insert("end", f"Tempo total de atraso: {minutos} min {segundos} s\n\n")
 
-@app.route('/gerenciar_alunos')
-@login_required
-def gerenciar_alunos():
-    conn = get_db_connection()
-    try:
-        if app.config['DATABASE_URL'].startswith('postgres://'):
-            cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute("""
-                SELECT p.id, p.nome, p.turno, p.turma, COUNT(r.id) as total_registros
-                FROM pessoas p
-                LEFT JOIN registros r ON p.id = r.pessoa_id
-                GROUP BY p.id, p.nome, p.turno, p.turma
-                ORDER BY p.nome
-            """)
-            alunos = cursor.fetchall()
-            
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row['nome'] for row in cursor.fetchall()]
-        else:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT p.id, p.nome, p.turno, p.turma, COUNT(r.id) as total_registros
-                FROM pessoas p
-                LEFT JOIN registros r ON p.id = r.pessoa_id
-                GROUP BY p.id
-                ORDER BY p.nome
-            """)
-            alunos = cursor.fetchall()
-            
-            cursor.execute("SELECT nome FROM turmas")
-            turmas = [row[0] for row in cursor.fetchall()]
-    finally:
-        conn.close()
-    
-    return render_template('gerenciar_alunos.html', alunos=alunos, turmas=turmas)
+        for turma in sorted(dados_por_turma.keys()):
+            ctk.CTkButton(frame_botoes, text=turma, command=lambda t=turma: mostrar_alunos(t)).pack(side="left", padx=5)
 
-@app.route('/api/deletar_aluno', methods=['POST'])
-@login_required
-def api_deletar_aluno():
+    ctk.CTkButton(frame, text="Cadastrar Pessoa", command=cadastrar).pack(pady=10)
+    ctk.CTkButton(frame, text="Iniciar Reconhecimento", command=iniciar).pack(pady=10)
+    ctk.CTkButton(frame, text="Ver Cadastrados", command=listar_cadastrados).pack(pady=10)
+
+    assinatura = ctk.CTkLabel(app, text="By Otávio Ruth from CCM Olavo Bilac", font=("Arial", 10), text_color="#008800")
+    assinatura.place(relx=0.99, rely=0.98, anchor="se")
+
+    app.mainloop()
+
+if __name__ == "__main__":
     try:
-        data = request.get_json()
-        aluno_id = data.get('id')
-        
-        if not aluno_id:
-            return jsonify({'success': False, 'message': 'ID do aluno não fornecido'})
-        
-        conn = get_db_connection()
-        try:
-            cursor = conn.cursor()
-            
-            if app.config['DATABA
+        iniciar_interface()
+    except Exception as erro:
+        print(f"[ERRO] {erro}")
